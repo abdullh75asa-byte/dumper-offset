@@ -1,7 +1,9 @@
-// offset_dumper.cpp — FiveM offset dumper / verifier (x64 only)
+// offset_dumper.cpp — FiveM external offset dumper / verifier / header generator (x64 only)
 // usage:
-//   offset_dumper.exe                  -> dump offsets (writes build_offsets.json + dumper.log)
-//   offset_dumper.exe verify <file>    -> re-validate an existing json
+//   offset_dumper.exe                        -> dump offsets (build_offsets.json + offsets.hpp + dumper.log)
+//   offset_dumper.exe --replay 0x1FBD4F0     -> force ReplayInterface, then dump
+//   offset_dumper.exe verify <file>          -> re-validate an existing json
+//   offset_dumper.exe header <file>          -> regenerate offsets.hpp from an existing json
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -20,6 +22,7 @@
 #include <utility>
 #include <algorithm>
 #include <unordered_set>
+#include <initializer_list>
 
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
@@ -28,6 +31,7 @@
 static HANDLE   g_h = nullptr;
 static uint64_t g_base = 0;
 static uint32_t g_size = 0;
+static DWORD    g_pid = 0;
 static FILE* g_log = nullptr;
 
 static void Log(const char* fmt, ...)
@@ -136,8 +140,8 @@ static DWORD GetPid()
             WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, n, sizeof(n), nullptr, nullptr);
             std::string s(n);
             std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-            if (s.find("fivem") == 0 && (s.find("gameprocess.exe") != std::string::npos ||
-                s.find("gtaprocess.exe") != std::string::npos))
+            if (s.find("gameprocess.exe") != std::string::npos ||
+                s.find("gtaprocess.exe") != std::string::npos)
             {
                 pid = pe.th32ProcessID;
                 break;
@@ -170,10 +174,11 @@ static uint32_t RealSize(uint64_t base)
 
     while (VirtualQueryEx(g_h, (LPCVOID)addr, &mbi, sizeof(mbi)))
     {
-        if (mbi.Type != MEM_IMAGE || (uint64_t)mbi.AllocationBase != base) break;
+        if ((uint64_t)mbi.AllocationBase != base) break;
+        if (mbi.Type != MEM_IMAGE) break;
         const uint64_t end = (uint64_t)mbi.BaseAddress + mbi.RegionSize;
         total = (uint32_t)(end - base);
-        if (total > 0x8000000) break;
+        if (total > 0x40000000) break; // 1GB safety cap
         addr = end;
     }
     return total;
@@ -198,13 +203,21 @@ static bool PredWorld(uint64_t g)
     return IsVtInModule(p);
 }
 
-static bool PredReplay(uint64_t g)
+static bool g_weakWorld = false;
+
+static bool PredWorldStrong(uint64_t g)
 {
-    const uint64_t r = Rd<uint64_t>(g);
-    if (!IsHeap(r)) return false;
-    const uint64_t ifc = Rd<uint64_t>(r + 0x18);
-    return IsHeap(ifc);
+    const uint64_t w = Rd<uint64_t>(g);
+    if (!IsVtInModule(w)) return false;
+    const uint64_t p = Rd<uint64_t>(w + 0x8);
+    if (!IsVtInModule(p)) return false;
+
+    float pos[3];
+    if (!RdBuf(p + 0x90, pos, sizeof(pos))) return false;
+    return IsVec3Ok(pos[0], pos[1], pos[2]);
 }
+
+static bool PredWorldAny(uint64_t g) { return g_weakWorld ? PredWorld(g) : PredWorldStrong(g); }
 
 static float g_vp[3];
 static int   g_sw = 0, g_sh = 0;
@@ -273,26 +286,15 @@ static bool CameraValid(uint64_t g, uint64_t localPed)
     return false;
 }
 
-// ---------------------------------------------------------------- generic scan
-static uint64_t ScanGlobals(bool (*pred)(uint64_t), uint64_t center, uint64_t radius)
+// ---------------------------------------------------------------- scanners
+static uint64_t ScanGlobals(bool (*pred)(uint64_t))
 {
-    uint64_t lo = g_base, hi = g_base + g_size;
-    if (center && radius)
-    {
-        lo = center > radius ? center - radius : g_base;
-        hi = center + radius;
-        if (lo < g_base) lo = g_base;
-        if (hi > g_base + g_size) hi = g_base + g_size;
-    }
-    lo &= ~7ULL;
-    hi &= ~7ULL;
-
     const size_t CHUNK = 0x100000;
     std::vector<uint8_t> buf(CHUNK + 8);
 
-    for (uint64_t a = lo; a < hi; a += CHUNK)
+    for (uint64_t a = g_base; a < g_base + g_size; a += CHUNK)
     {
-        const size_t want = (size_t)std::min<uint64_t>(CHUNK + 8, hi - a);
+        const size_t want = (size_t)std::min<uint64_t>(CHUNK + 8, g_base + g_size - a);
         SIZE_T got = 0;
         if (!ReadProcessMemory(g_h, (LPCVOID)a, buf.data(), want, &got) || got < 8) continue;
 
@@ -307,65 +309,279 @@ static uint64_t ScanGlobals(bool (*pred)(uint64_t), uint64_t center, uint64_t ra
     return 0;
 }
 
-// ---------------------------------------------------------------- resolvers
-static uint64_t ResolveReplay()
+// writable regions only: far fewer false positives than a whole-image scan
+static uint64_t ScanWritable(bool (*pred)(uint64_t))
 {
-    std::vector<uint64_t> hits;
-    FindSigN("48 8D 0D ? ? ? ? 48 8B D7 E8", 8, hits);
+    uint64_t addr = g_base;
+    MEMORY_BASIC_INFORMATION mbi{};
+    const size_t CH = 0x100000;
+    std::vector<uint8_t> buf(CH + 8);
 
-    for (uint64_t a : hits)
+    while (VirtualQueryEx(g_h, (LPCVOID)addr, &mbi, sizeof(mbi)))
     {
-        const uint64_t g = Rip(a, 3);
-        if (g && PredReplay(g))
+        const uint64_t rbase = (uint64_t)mbi.BaseAddress;
+        const uint64_t rend = rbase + (uint64_t)mbi.RegionSize;
+        addr = rend;
+        if (rbase >= g_base + g_size) break;
+        if ((uint64_t)mbi.AllocationBase != g_base) continue;
+        if (mbi.State != MEM_COMMIT) continue;
+
+        const DWORD okp = PAGE_READWRITE | PAGE_WRITECOPY |
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (!(mbi.Protect & okp)) continue;
+
+        const uint64_t lim = rend < g_base + g_size ? rend : g_base + g_size;
+        for (uint64_t a = rbase; a < lim; a += CH)
         {
-            Log("[+] ReplayInterface = +0x%X (sig)", (unsigned)(g - g_base));
-            return g;
+            const size_t want = (size_t)std::min<uint64_t>(CH + 8, lim - a);
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(g_h, (LPCVOID)a, buf.data(), want, &got) || got < 8) continue;
+
+            for (size_t i = 0; i + 8 <= got; i += 8)
+            {
+                uint64_t v = 0;
+                memcpy(&v, buf.data() + i, 8);
+                if (!IsHeap(v)) continue;
+                if (pred(a + i)) return a + i;
+            }
         }
     }
-
-    const uint64_t g = ScanGlobals(PredReplay, 0, 0);
-    if (g) Log("[+] ReplayInterface = +0x%X (scan)", (unsigned)(g - g_base));
-    return g;
+    return 0;
 }
 
+// ---------------------------------------------------------------- ped list
 struct PedList { uint64_t ifc = 0, arr = 0; int cnt = 0; uint32_t ifcOff = 0, listOff = 0; };
+
+static bool ValidPedList(uint64_t arr, int cnt, int minHits)
+{
+    if (!IsHeap(arr) || cnt <= 0 || cnt > 512) return false;
+    const int n = cnt < 32 ? cnt : 32;
+    int hits = 0;
+    for (int i = 0; i < n; ++i)
+        if (IsVtInModule(Rd<uint64_t>(arr + (uint64_t)i * 0x10)))
+            if (++hits >= minHits) return true;
+    return false;
+}
 
 static bool ProbePedList(uint64_t ifc, PedList& out)
 {
     if (!IsHeap(ifc)) return false;
 
+    int bestHits = 0;
     uint64_t bestArr = 0;
     int bestCnt = 0;
     uint32_t bestOff = 0;
-    int bestHits = -1;
 
-    for (int pass = 0; pass < 2; ++pass)
+    for (uint32_t o = 0x80; o <= 0x220; o += 8)
     {
-        for (uint32_t o = 0x80; o <= 0x220; o += 8)
+        // layout A: array pointer at +o, count right after it
+        const uint64_t arr = Rd<uint64_t>(ifc + o);
+        for (int cs = 8; cs <= 0xC; cs += 4)
         {
-            const uint64_t arr = Rd<uint64_t>(ifc + o);
-            const int cnt = Rd<int>(ifc + o + 8);
-            if (!IsHeap(arr) || cnt <= 0 || cnt > 1500) continue;
+            const int cnt = Rd<int>(ifc + o + cs);
+            if (!ValidPedList(arr, cnt, 1)) continue;
 
             int hits = 0;
-            for (int i = 0; i < cnt && i < 64; ++i)
+            for (int i = 0; i < cnt && i < 32; ++i)
                 if (IsVtInModule(Rd<uint64_t>(arr + (uint64_t)i * 0x10)))
-                    if (++hits >= 2) break;
+                    if (++hits >= 3) break;
 
-            if (pass == 0 && hits < 2) continue;
             if (hits > bestHits) { bestHits = hits; bestArr = arr; bestCnt = cnt; bestOff = o; }
         }
-        if (bestArr) break;
-    }
-    if (!bestArr) return false;
 
+        // layout B: inline array, count at +0x1000 / +0x1004
+        for (int cs = 0; cs <= 4; cs += 4)
+        {
+            const int cnt = Rd<int>(ifc + o + 0x1000 + cs);
+            if (!ValidPedList(ifc + o, cnt, 1)) continue;
+
+            int hits = 0;
+            for (int i = 0; i < cnt && i < 32; ++i)
+                if (IsVtInModule(Rd<uint64_t>(ifc + o + (uint64_t)i * 0x10)))
+                    if (++hits >= 3) break;
+
+            if (hits > bestHits) { bestHits = hits; bestArr = ifc + o; bestCnt = cnt; bestOff = o; }
+        }
+    }
+
+    if (bestHits < 1) return false;
+
+    out.ifc = ifc;
     out.arr = bestArr;
     out.cnt = bestCnt;
     out.listOff = bestOff;
+    out.ifcOff = (uint32_t)(ifc - g_base);
     return true;
 }
 
-static uint64_t ResolveWorld(uint64_t list, int cnt)
+// ---------------------------------------------------------------- replay
+static uint32_t g_childOff = 0x18;  // CPedInterface offset inside ReplayInterface
+static uint32_t g_listOff = 0x100;  // ped array offset inside CPedInterface (learned)
+
+static bool PredReplayStrict(uint64_t g, uint32_t* childOff, uint32_t* listOff)
+{
+    const uint64_t r = Rd<uint64_t>(g);
+    if (!IsVtInModule(r)) return false;
+
+    const uint32_t kids[] = { 0x18, 0x10, 0x20, 0x28 };
+    for (uint32_t k : kids)
+    {
+        const uint64_t ifc = Rd<uint64_t>(r + k);
+        if (!IsHeap(ifc)) continue;
+
+        for (uint32_t o = 0x80; o <= 0x220; o += 8)
+        {
+            const uint64_t arr = Rd<uint64_t>(ifc + o);
+            for (int cs = 8; cs <= 0xC; cs += 4)
+                if (ValidPedList(arr, Rd<int>(ifc + o + cs), 2))
+                {
+                    if (childOff) *childOff = k;
+                    if (listOff)  *listOff = o;
+                    return true;
+                }
+            for (int cs = 0; cs <= 4; cs += 4)
+                if (ValidPedList(ifc + o, Rd<int>(ifc + o + 0x1000 + cs), 2))
+                {
+                    if (childOff) *childOff = k;
+                    if (listOff)  *listOff = o;
+                    return true;
+                }
+        }
+    }
+    return false;
+}
+
+static bool PredReplay(uint64_t g) { return PredReplayStrict(g, nullptr, nullptr); }
+
+static bool PredReplayScan(uint64_t addr)
+{
+    return PredReplayStrict(addr, &g_childOff, &g_listOff);
+}
+
+static uint64_t ResolveReplayOnce()
+{
+    std::vector<uint64_t> hits;
+    FindSigN("48 8D 0D ? ? ? ? 48 8B D7 E8", 16, hits);
+
+    for (uint64_t a : hits)
+    {
+        const uint64_t g = Rip(a, 3);
+        if (g && PredReplayStrict(g, &g_childOff, &g_listOff))
+        {
+            Log("[+] ReplayInterface = +0x%X (sig) child=+0x%X list=+0x%X",
+                (unsigned)(g - g_base), g_childOff, g_listOff);
+            return g;
+        }
+    }
+
+    const uint64_t g = ScanWritable(PredReplayScan);
+    if (g)
+        Log("[+] ReplayInterface = +0x%X (scan) child=+0x%X list=+0x%X",
+            (unsigned)(g - g_base), g_childOff, g_listOff);
+    return g;
+}
+
+// strong path: the ped list must contain the local ped
+static bool TryReplayForPed(uint64_t g, uint64_t localPed, PedList& out)
+{
+    const uint64_t r = Rd<uint64_t>(g);
+    if (!IsVtInModule(r)) return false;
+
+    const uint32_t kids[] = { 0x18, 0x10, 0x20, 0x28 };
+    for (uint32_t k : kids)
+    {
+        const uint64_t ifc = Rd<uint64_t>(r + k);
+        if (!IsHeap(ifc)) continue;
+
+        for (uint32_t o = 0x80; o <= 0x220; o += 8)
+        {
+            const uint64_t arr = Rd<uint64_t>(ifc + o);
+            for (int cs = 8; cs <= 0xC; cs += 4)
+            {
+                const int cnt = Rd<int>(ifc + o + cs);
+                if (!IsHeap(arr) || cnt <= 0 || cnt > 512) continue;
+                if (!PedInList(localPed, arr, cnt)) continue;
+
+                out.ifc = ifc; out.arr = arr; out.cnt = cnt;
+                out.ifcOff = (uint32_t)(ifc - g_base); out.listOff = o;
+                g_childOff = k; g_listOff = o;
+                return true;
+            }
+            for (int cs = 0; cs <= 4; cs += 4)
+            {
+                const int cnt = Rd<int>(ifc + o + 0x1000 + cs);
+                if (cnt <= 0 || cnt > 512) continue;
+                if (!PedInList(localPed, ifc + o, cnt)) continue;
+
+                out.ifc = ifc; out.arr = ifc + o; out.cnt = cnt;
+                out.ifcOff = (uint32_t)(ifc - g_base); out.listOff = o;
+                g_childOff = k; g_listOff = o;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static uint64_t FindReplayForPed(uint64_t localPed, PedList& out)
+{
+    std::vector<uint64_t> hits;
+    FindSigN("48 8D 0D ? ? ? ? 48 8B D7 E8", 16, hits);
+    for (uint64_t a : hits)
+    {
+        const uint64_t g = Rip(a, 3);
+        if (!g) continue;
+        if (TryReplayForPed(g, localPed, out))
+        {
+            Log("[+] ReplayInterface = +0x%X (sig, localPed in list)", (unsigned)(g - g_base));
+            return g;
+        }
+    }
+
+    uint64_t addr = g_base;
+    MEMORY_BASIC_INFORMATION mbi{};
+    const size_t CH = 0x100000;
+    std::vector<uint8_t> buf(CH + 8);
+
+    while (VirtualQueryEx(g_h, (LPCVOID)addr, &mbi, sizeof(mbi)))
+    {
+        const uint64_t rbase = (uint64_t)mbi.BaseAddress;
+        const uint64_t rend = rbase + (uint64_t)mbi.RegionSize;
+        addr = rend;
+        if (rbase >= g_base + g_size) break;
+        if ((uint64_t)mbi.AllocationBase != g_base) continue;
+        if (mbi.State != MEM_COMMIT) continue;
+
+        const DWORD okp = PAGE_READWRITE | PAGE_WRITECOPY |
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (!(mbi.Protect & okp)) continue;
+
+        const uint64_t lim = rend < g_base + g_size ? rend : g_base + g_size;
+        for (uint64_t a = rbase; a < lim; a += CH)
+        {
+            const size_t want = (size_t)std::min<uint64_t>(CH + 8, lim - a);
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(g_h, (LPCVOID)a, buf.data(), want, &got) || got < 8) continue;
+
+            for (size_t i = 0; i + 8 <= got; i += 8)
+            {
+                uint64_t g = 0;
+                memcpy(&g, buf.data() + i, 8);
+                if (!IsHeap(g)) continue;
+                if (TryReplayForPed(g, localPed, out))
+                {
+                    Log("[+] ReplayInterface = +0x%X (scan, localPed in list)",
+                        (unsigned)((a + i) - g_base));
+                    return a + i;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- world
+static uint64_t ResolveWorldStrong()
 {
     std::vector<uint64_t> hits;
     FindSigN("48 8B 05 ? ? ? ? 48 8B 48 08 48 85 C9 74 07", 8, hits);
@@ -373,38 +589,19 @@ static uint64_t ResolveWorld(uint64_t list, int cnt)
     for (uint64_t a : hits)
     {
         const uint64_t g = Rip(a, 3);
-        if (!g || !PredWorld(g)) continue;
-        if (!PedInList(Rd<uint64_t>(Rd<uint64_t>(g) + 8), list, cnt)) continue;
-        Log("[+] World = +0x%X (sig)", (unsigned)(g - g_base));
-        return g;
-    }
-
-    const size_t CHUNK = 0x100000;
-    std::vector<uint8_t> buf(CHUNK);
-
-    for (uint64_t base = g_base; base < g_base + g_size; base += CHUNK)
-    {
-        const size_t want = (size_t)std::min<uint64_t>(CHUNK, g_base + g_size - base);
-        SIZE_T got = 0;
-        if (!ReadProcessMemory(g_h, (LPCVOID)base, buf.data(), want, &got) || got < 8) continue;
-
-        for (size_t i = 0; i + 8 <= got; i += 8)
+        if (g && PredWorldAny(g))
         {
-            uint64_t v = 0;
-            memcpy(&v, buf.data() + i, 8);
-            if (!IsHeap(v)) continue;
-
-            const uint64_t a = base + i;
-            if (!PredWorld(a)) continue;
-            if (!PedInList(Rd<uint64_t>(Rd<uint64_t>(a) + 8), list, cnt)) continue;
-
-            Log("[+] World = +0x%X (scan)", (unsigned)(a - g_base));
-            return a;
+            Log("[+] World = +0x%X (sig)", (unsigned)(g - g_base));
+            return g;
         }
     }
-    return 0;
+
+    const uint64_t g = ScanWritable(PredWorldAny);
+    if (g) Log("[+] World = +0x%X (scan)", (unsigned)(g - g_base));
+    return g;
 }
 
+// ---------------------------------------------------------------- field resolvers
 static uint64_t ResolvePedPos(uint64_t list, int cnt)
 {
     std::vector<uint64_t> peds;
@@ -472,7 +669,7 @@ static uint64_t ResolveViewPort(const float* probe, int sw, int sh, uint64_t& ou
             }
     }
 
-    const uint64_t g = ScanGlobals(PredVpGlobal, 0, 0);
+    const uint64_t g = ScanGlobals(PredVpGlobal);
     if (!g) return 0;
 
     const uint64_t vp = Rd<uint64_t>(g);
@@ -602,7 +799,8 @@ static void ResolveHandleBullet(uint64_t& handleBullet, uint64_t& cave)
 static void ResolveStruct(uint64_t ped, uint64_t& pedHealth, uint64_t& maxHealth,
     uint64_t& armor, uint64_t& playerInfo, uint64_t& frag)
 {
-    // health / maxhealth — health carries the +100 offset, max sits right after
+    // health / maxhealth — health carries the +100 bias, max sits right after
+    int bestHp = -1;
     for (uint32_t off = 0x240; off <= 0x340; off += 4)
     {
         const float h = Rd<float>(ped + off);
@@ -611,27 +809,44 @@ static void ResolveStruct(uint64_t ped, uint64_t& pedHealth, uint64_t& maxHealth
         if (!(m > 1.f && m < 5000.f)) continue;
         if (m < h - 1.f) continue;
 
-        Log("[?] health candidate +0x%X (%.1f / %.1f)%s", off, h, m,
-            fabsf(h - m) < 0.5f ? "  <= full hp" : "");
-    }
+        int score = 0;
+        if (fabsf(h - m) < 0.5f)    score += 4;
+        if (fabsf(h - 200.f) < 60.f) score += 3;
+        if (fabsf(m - 200.f) < 60.f) score += 2;
 
-    // armor — small float/int in the 0..100 band
+        if (score > bestHp) { bestHp = score; pedHealth = off; maxHealth = off + 4; }
+    }
+    if (pedHealth)
+        Log("[+] health/max = +0x%X/+0x%X (%.1f / %.1f)", (unsigned)pedHealth, (unsigned)maxHealth,
+            Rd<float>(ped + pedHealth), Rd<float>(ped + maxHealth));
+
+    // armor — float and int agree, 1..100
+    int bestArmor = -1;
     for (uint32_t off = 0x1400; off <= 0x1600; off += 4)
     {
         const float a = Rd<float>(ped + off);
         const int   ai = Rd<int>(ped + off);
-        if (a > 0.f && a <= 100.f && ai >= 0 && ai <= 100)
-            Log("[?] armor candidate +0x%X (float %.1f / int %d)", off, a, ai);
-    }
+        if (!(a > 0.f && a <= 100.f)) continue;
+        if (ai < 0 || ai > 100) continue;
+        if (fabsf(a - (float)ai) > 0.01f) continue;
 
-    // PlayerInfo — heap ptr with a vtable whose +0xE8 is a sane net id
+        if (ai > bestArmor) { bestArmor = ai; armor = off; }
+    }
+    if (armor) Log("[+] armor = +0x%X (%.1f)", (unsigned)armor, Rd<float>(ped + armor));
+
+    // PlayerInfo — heap ptr with vtable and a sane net id
     for (uint32_t off = 0x1000; off <= 0x1200; off += 8)
     {
         const uint64_t p = Rd<uint64_t>(ped + off);
         if (!IsVtInModule(p)) continue;
 
         const int id = Rd<int>(p + 0xE8);
-        if (id > 0 && id < 1024) Log("[?] PlayerInfo candidate +0x%X (netId=%d)", off, id);
+        if (id > 0 && id < 1024)
+        {
+            playerInfo = off;
+            Log("[+] PlayerInfo = +0x%X (netId=%d)", (unsigned)off, id);
+            break;
+        }
     }
 
     // FragInsNmGTA — ptr -> +0x68 -> +0x178 -> heap (crSkeletonData)
@@ -644,14 +859,45 @@ static void ResolveStruct(uint64_t ped, uint64_t& pedHealth, uint64_t& maxHealth
         const uint64_t r = Rd<uint64_t>(q + 0x178);
         if (!IsHeap(r)) continue;
 
-        Log("[?] FragInsNmGTA candidate +0x%X", off);
+        frag = off;
+        Log("[+] FragInsNmGTA = +0x%X", (unsigned)off);
+        break;
     }
 
-    pedHealth = 0x280;
-    maxHealth = 0x284;
-    armor = 0x150C;
-    playerInfo = 0x10A8;
-    frag = 0x1430;
+    if (!pedHealth)  pedHealth = 0x280;
+    if (!maxHealth)  maxHealth = 0x284;
+    if (!armor)      armor = 0x150C;
+    if (!playerInfo) playerInfo = 0x10A8;
+    if (!frag)       frag = 0x1430;
+}
+
+// ---------------------------------------------------------------- build fingerprint
+static uint64_t Fnv1a(const void* data, size_t n, uint64_t h = 0xcbf29ce484222325ULL)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ULL; }
+    return h;
+}
+
+// PE header + first .text page + image size -> stable per build
+static uint64_t HashBuild()
+{
+    uint8_t hdr[0x400] = {};
+    if (!RdBuf(g_base, hdr, sizeof(hdr))) return 0;
+
+    uint64_t h = Fnv1a(hdr, sizeof(hdr));
+
+    const uint32_t lfanew = *(const uint32_t*)(hdr + 0x3C);
+    if (lfanew && lfanew < 0x400)
+    {
+        h = Fnv1a(hdr + lfanew + 0x08, 4, h); // TimeDateStamp
+        h = Fnv1a(hdr + lfanew + 0x40, 4, h); // CheckSum
+    }
+
+    uint8_t text[0x1000] = {};
+    if (RdBuf(g_base + 0x1000, text, sizeof(text))) h = Fnv1a(text, sizeof(text), h);
+    h = Fnv1a(&g_size, sizeof(g_size), h);
+    return h;
 }
 
 // ---------------------------------------------------------------- json
@@ -674,7 +920,6 @@ static void WriteJson(const std::vector<std::pair<const char*, uint64_t>>& kv, c
     Log("[+] wrote %s", path);
 }
 
-// ---------------------------------------------------------------- verify
 static uint64_t ReadJsonValue(const std::string& all, const char* key)
 {
     const std::string k = std::string("\"") + key + "\"";
@@ -689,18 +934,180 @@ static uint64_t ReadJsonValue(const std::string& all, const char* key)
     return (uint64_t)_strtoui64(all.c_str() + p, nullptr, 0);
 }
 
-static int Verify(const char* path)
+// ---------------------------------------------------------------- header generator
+struct HdrMap { const char* key; const char* ns; const char* name; };
+
+static const HdrMap kMap[] = {
+    { "World",           "globals",  "World" },
+    { "ReplayInterface", "globals",  "ReplayInterface" },
+    { "ViewPort",        "globals",  "ViewPort" },
+    { "Camera",          "globals",  "Camera" },
+    { "BlipList",        "globals",  "BlipList" },
+    { "PlayerAimingAt",  "globals",  "PlayerAimingAt" },
+    { "bIsPlayerAiming", "globals",  "bIsPlayerAiming" },
+    { "HandleBullet",    "globals",  "HandleBullet" },
+    { "ViewMatrix",      "viewport", "ViewMatrix" },
+    { "PedInterfaceOff", "iface",    "PedInterface" },
+    { "PedListOff",      "iface",    "PedList" },
+    { "PedMaxOff",       "iface",    "PedListMax" },
+    { "PedPos",          "ped",      "Position" },
+    { "PedHealth",       "ped",      "Health" },
+    { "MaxHealth",       "ped",      "MaxHealth" },
+    { "Armor",           "ped",      "Armor" },
+    { "PlayerInfo",      "ped",      "PlayerInfo" },
+    { "FragInsNmGTA",    "ped",      "FragInsNmGTA" },
+};
+
+static uint64_t HdrValue(const std::vector<std::pair<const char*, uint64_t>>& kv, const char* key)
+{
+    for (const auto& p : kv)
+        if (strcmp(p.first, key) == 0) return p.second;
+    return 0;
+}
+
+static bool ReadWholeFile(const char* path, std::string& out)
 {
     FILE* f = nullptr;
     fopen_s(&f, path, "rb");
-    if (!f) { Log("[-] cannot open %s", path); return 2; }
+    if (!f) return false;
 
-    std::string all;
     char b[4096];
     size_t n = 0;
-    while ((n = fread(b, 1, sizeof(b), f)) > 0) all.append(b, n);
+    while ((n = fread(b, 1, sizeof(b), f)) > 0) out.append(b, n);
     fclose(f);
+    return !out.empty();
+}
 
+static void WriteNetEnum(FILE* f, uint64_t list, int cnt, uint32_t piOff)
+{
+    fprintf(f, "    namespace net\n    {\n");
+    fprintf(f, "        // netIds sampled in this dump session - dynamic, re-dump per session\n");
+    fprintf(f, "        enum class NetId : std::uint32_t\n        {\n");
+
+    int emitted = 0;
+    std::unordered_set<int> seen;
+    const int n = cnt > 0 ? (cnt < 512 ? cnt : 512) : 0;
+
+    for (int i = 0; i < n; ++i)
+    {
+        const uint64_t ped = Rd<uint64_t>(list + (uint64_t)i * 0x10);
+        if (!IsVtInModule(ped)) continue;
+
+        const uint64_t pi = Rd<uint64_t>(ped + piOff);
+        if (!IsHeap(pi)) continue;
+
+        const int id = Rd<int>(pi + 0xE8);
+        if (id <= 0 || id > 0xFFFF) continue;
+        if (!seen.insert(id).second) continue;
+
+        char name[32] = {};
+        RdBuf(pi + 0x20, name, sizeof(name) - 1);
+        for (char& c : name)
+            if (c && (c < 0x20 || c > 0x7E || c == '/' || c == '*')) c = '_';
+        if (!name[0]) strcpy_s(name, "unknown");
+
+        fprintf(f, "            Player_%d = %d,   // %s\n", ++emitted, id, name);
+    }
+
+    if (!emitted) fprintf(f, "            None = 0,   // no peds with PlayerInfo on this run\n");
+    fprintf(f, "        };\n    }\n\n");
+}
+
+static void WriteHeader(const std::vector<std::pair<const char*, uint64_t>>& kv, const char* path,
+    uint64_t list, int cnt, uint32_t piOff)
+{
+    FILE* f = nullptr;
+    fopen_s(&f, path, "w");
+    if (!f) { Log("[-] cannot write %s", path); return; }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const uint64_t hash = HdrValue(kv, "BuildHash");
+
+    fprintf(f, "#pragma once\n");
+    fprintf(f, "// ---------------------------------------------------------------------------\n");
+    fprintf(f, "// generated by offset_dumper  %04u-%02u-%02u %02u:%02u:%02u\n",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    fprintf(f, "// target : FiveM_GTAProcess.exe  pid=%lu  imagebase=0x%llX  size=0x%X\n",
+        g_pid, (unsigned long long)g_base, g_size);
+    fprintf(f, "// globals: module RVAs  ->  read with  *(T*)(base + value)\n");
+    fprintf(f, "// ped list: stride 0x10, entry 0 is the ped pointer; iface offsets chain from ReplayInterface\n");
+    fprintf(f, "// TODO   : not resolved on this run (kept at 0x0 so the SDK still compiles)\n");
+    fprintf(f, "// ---------------------------------------------------------------------------\n\n");
+    fprintf(f, "#include <cstdint>\n#include <cstddef>\n\n");
+    fprintf(f, "namespace fivem\n{\n");
+
+    fprintf(f, "    // ---- build fingerprint ---------------------------------------------\n");
+    fprintf(f, "    // stale check: if (HashBuild(base, size) != kBuildHash) -> re-dump\n");
+    fprintf(f, "    inline constexpr std::uint64_t kBuildHash = 0x%016llXULL;\n\n",
+        (unsigned long long)hash);
+
+    fprintf(f, "    inline std::uint64_t fnv1a(const std::uint8_t* p, std::size_t n, std::uint64_t h)\n");
+    fprintf(f, "    {\n");
+    fprintf(f, "        for (std::size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ULL; }\n");
+    fprintf(f, "        return h;\n");
+    fprintf(f, "    }\n\n");
+
+    fprintf(f, "    inline std::uint64_t HashBuild(std::uintptr_t base, std::uint32_t size)\n");
+    fprintf(f, "    {\n");
+    fprintf(f, "        const auto* b = reinterpret_cast<const std::uint8_t*>(base);\n");
+    fprintf(f, "        std::uint64_t h = 0xcbf29ce484222325ULL;\n");
+    fprintf(f, "        h = fnv1a(b, 0x400, h);\n");
+    fprintf(f, "        const std::uint32_t lfanew = *reinterpret_cast<const std::uint32_t*>(b + 0x3C);\n");
+    fprintf(f, "        if (lfanew && lfanew < 0x400)\n");
+    fprintf(f, "        {\n");
+    fprintf(f, "            h = fnv1a(b + lfanew + 0x08, 4, h);\n");
+    fprintf(f, "            h = fnv1a(b + lfanew + 0x40, 4, h);\n");
+    fprintf(f, "        }\n");
+    fprintf(f, "        h = fnv1a(b + 0x1000, 0x1000, h);\n");
+    fprintf(f, "        h = fnv1a(reinterpret_cast<const std::uint8_t*>(&size), sizeof(size), h);\n");
+    fprintf(f, "        return h;\n");
+    fprintf(f, "    }\n\n");
+
+    const char* order[] = { "globals", "viewport", "iface", "ped" };
+    for (const char* ns : order)
+    {
+        fprintf(f, "    namespace %s\n    {\n", ns);
+        for (const auto& m : kMap)
+        {
+            if (strcmp(m.ns, ns) != 0) continue;
+            const uint64_t v = HdrValue(kv, m.key);
+            if (v)
+                fprintf(f, "        inline constexpr std::uintptr_t %-16s = 0x%llX;\n",
+                    m.name, (unsigned long long)v);
+            else
+                fprintf(f, "        inline constexpr std::uintptr_t %-16s = 0x0; // TODO\n", m.name);
+        }
+        fprintf(f, "    }\n\n");
+    }
+
+    WriteNetEnum(f, list, cnt, piOff);
+
+    fprintf(f, "} // namespace fivem\n");
+    fclose(f);
+    Log("[+] wrote %s (build hash 0x%016llX)", path, (unsigned long long)hash);
+}
+
+static int ConvertToHeader(const char* jsonPath)
+{
+    std::string all;
+    if (!ReadWholeFile(jsonPath, all)) { Log("[-] cannot read %s", jsonPath); return 2; }
+
+    std::vector<std::pair<const char*, uint64_t>> kv;
+    for (const auto& m : kMap) kv.push_back({ m.key, ReadJsonValue(all, m.key) });
+    kv.push_back({ "BuildHash", ReadJsonValue(all, "BuildHash") });
+
+    const uint32_t piOff = (uint32_t)ReadJsonValue(all, "PlayerInfo");
+    WriteHeader(kv, "offsets.hpp", 0, 0, piOff);
+    Log("[i] header generated from %s (net enum needs a live dump)", jsonPath);
+    return 0;
+}
+
+// ---------------------------------------------------------------- verify
+static int Verify(const char* path)
+{
+    std::string all;
+    if (!ReadWholeFile(path, all)) { Log("[-] cannot open %s", path); return 2; }
     if (all.size() < 10) { Log("[-] %s looks empty", path); return 2; }
 
     int pass = 0, fail = 0;
@@ -710,6 +1117,13 @@ static int Verify(const char* path)
             Log("%s %-20s", ok ? "[PASS]" : "[FAIL]", name);
         };
 
+    const uint64_t storedHash = ReadJsonValue(all, "BuildHash");
+    const uint64_t curHash = HashBuild();
+    rep("BuildHash", !storedHash || storedHash == curHash);
+    if (storedHash && storedHash != curHash)
+        Log("[!] stored 0x%016llX vs current 0x%016llX - offsets are from another build",
+            (unsigned long long)storedHash, (unsigned long long)curHash);
+
     const uint64_t replayG = ReadJsonValue(all, "ReplayInterface");
     rep("ReplayInterface", replayG && PredReplay(g_base + replayG));
 
@@ -717,19 +1131,25 @@ static int Verify(const char* path)
     bool listOk = false;
     if (replayG)
     {
-        pl.ifc = Rd<uint64_t>(g_base + replayG + 0x18);
-        listOk = ProbePedList(pl.ifc, pl);
-        if (!listOk) Log("[-] ped list probe failed");
+        const uint64_t childOff = ReadJsonValue(all, "PedInterfaceOff");
+        const uint64_t listOff = ReadJsonValue(all, "PedListOff");
+        if (childOff)
+        {
+            pl.ifc = Rd<uint64_t>(g_base + replayG + childOff);
+            listOk = ProbePedList(pl.ifc, pl) && (!listOff || pl.listOff == (uint32_t)listOff);
+            if (!listOk) Log("[-] ped list probe failed");
+        }
     }
     rep("PedList", listOk);
 
     const uint64_t worldG = ReadJsonValue(all, "World");
     bool worldOk = false;
     if (worldG && PredWorld(g_base + worldG))
-        worldOk = PedInList(Rd<uint64_t>(Rd<uint64_t>(g_base + worldG) + 8), pl.arr, pl.cnt);
+        worldOk = IsVtInModule(Rd<uint64_t>(Rd<uint64_t>(g_base + worldG) + 8));
     rep("World", worldOk);
 
     const uint64_t localPed = worldOk ? Rd<uint64_t>(Rd<uint64_t>(g_base + worldG) + 8) : 0;
+    rep("LocalPedInList", listOk && localPed && PedInList(localPed, pl.arr, pl.cnt));
 
     const uint64_t vpG = ReadJsonValue(all, "ViewPort");
     const uint64_t vm = ReadJsonValue(all, "ViewMatrix");
@@ -790,10 +1210,18 @@ int main(int argc, char** argv)
             return 0;
     }
 
-    if (argc > 1 && _stricmp(argv[1], "verify") != 0)
+    bool isVerify = false;
+    bool isHeader = false;
+    const char* verifyPath = nullptr;
+    const char* headerPath = nullptr;
+    uint64_t replayOverride = 0;
+
+    for (int i = 1; i < argc; ++i)
     {
-        Log("usage: offset_dumper.exe [verify <file>]");
-        return 2;
+        if (_stricmp(argv[i], "verify") == 0 && i + 1 < argc) { isVerify = true; verifyPath = argv[i + 1]; ++i; }
+        else if (_stricmp(argv[i], "header") == 0 && i + 1 < argc) { isHeader = true; headerPath = argv[i + 1]; ++i; }
+        else if (_stricmp(argv[i], "--replay") == 0 && i + 1 < argc) { replayOverride = (uint64_t)_strtoui64(argv[i + 1], nullptr, 0); ++i; }
+        else { Log("usage: offset_dumper.exe [--replay 0xADDR] [verify <file>] [header <file>]"); return 2; }
     }
 
     const DWORD pid = GetPid();
@@ -803,6 +1231,7 @@ int main(int argc, char** argv)
         system("pause");
         return 2;
     }
+    g_pid = pid;
 
     g_h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
     if (!g_h)
@@ -824,38 +1253,73 @@ int main(int argc, char** argv)
     }
 
     fopen_s(&g_log, "dumper.log", "w");
+    if (isHeader) return ConvertToHeader(headerPath);
+    if (isVerify) return Verify(verifyPath);
 
-    if (argc >= 3) return Verify(argv[2]);
-
-    const uint64_t replayG = ResolveReplay();
-    if (!replayG)
+    // ---- phase 1: world + local ped
+    uint64_t worldG = 0, localPed = 0;
+    for (int attempt = 0; attempt < 60; ++attempt)
     {
-        Log("[-] ReplayInterface not found - abort");
+        if (attempt == 20 && !g_weakWorld) { g_weakWorld = true; Log("[i] relaxing world predicate"); }
+        if (!worldG) worldG = ResolveWorldStrong();
+        if (worldG)
+        {
+            localPed = Rd<uint64_t>(Rd<uint64_t>(worldG) + 8);
+            if (localPed && IsVtInModule(localPed)) break;
+            worldG = 0;
+            localPed = 0;
+        }
+        Log("[i] waiting for world / local ped %d/60 (spawn in a server)", attempt + 1);
+        Sleep(1000);
+    }
+    if (!worldG || !localPed)
+    {
+        Log("[-] world / local ped not found - abort");
+        if (g_log) fclose(g_log);
         system("pause");
         return 1;
     }
-
-    PedList pl{};
-    pl.ifc = Rd<uint64_t>(g_base + replayG + 0x18);
-    if (!ProbePedList(pl.ifc, pl))
-    {
-        Log("[-] ped list not found - abort (are you spawned?)");
-        system("pause");
-        return 1;
-    }
-    Log("[+] pedList ifc+0x%X list+0x%X cnt=%d", pl.ifcOff, pl.listOff, pl.cnt);
-
-    const uint64_t worldG = ResolveWorld(pl.arr, pl.cnt);
-    if (!worldG)
-    {
-        Log("[-] World not found - abort");
-        system("pause");
-        return 1;
-    }
-
-    const uint64_t localPed = Rd<uint64_t>(Rd<uint64_t>(g_base + worldG) + 8);
     Log("[i] localPed = 0x%llX", (unsigned long long)localPed);
 
+    // ---- phase 2: replay interface, validated by localPed membership
+    PedList pl{};
+    uint64_t replayG = 0;
+
+    if (replayOverride)
+    {
+        const uint64_t rg = g_base + replayOverride;
+        if (TryReplayForPed(rg, localPed, pl)) replayG = rg;
+        else Log("[!] CLI replay did not contain localPed - scanning anyway");
+    }
+
+    for (int attempt = 0; !replayG && attempt < 45; ++attempt)
+    {
+        replayG = FindReplayForPed(localPed, pl);
+        if (replayG) break;
+
+        if (attempt == 20)
+        {
+            Log("[i] membership match empty - also trying heuristic probe");
+            const uint64_t rg = ResolveReplayOnce();
+            if (rg)
+                for (uint32_t k : { 0x18u, 0x10u, 0x20u, 0x28u })
+                    if (ProbePedList(Rd<uint64_t>(rg + k), pl)) { g_childOff = k; replayG = rg; break; }
+            if (replayG) break;
+        }
+        Log("[i] replay interface not matched %d/45", attempt + 1);
+        Sleep(1000);
+    }
+    if (!replayG || !pl.arr || pl.cnt <= 0)
+    {
+        Log("[-] ReplayInterface not found - abort");
+        if (g_log) fclose(g_log);
+        system("pause");
+        return 1;
+    }
+    Log("[+] ReplayInterface = +0x%X child=+0x%X list=+0x%X cnt=%d",
+        (unsigned)(replayG - g_base), g_childOff, pl.listOff, pl.cnt);
+
+    // ---- phase 3: ped position
     uint64_t pedPos = 0x90;
     float lp[3];
     if (!RdBuf(localPed + 0x90, lp, sizeof(lp)) || !IsVec3Ok(lp[0], lp[1], lp[2]))
@@ -865,6 +1329,7 @@ int main(int argc, char** argv)
         RdBuf(localPed + pedPos, lp, sizeof(lp));
     }
 
+    // ---- phase 4: remaining globals
     uint64_t viewMatrix = 0;
     const uint64_t vpG = ResolveViewPort(lp, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), viewMatrix);
     const uint64_t camG = ResolveCamera(localPed);
@@ -877,7 +1342,9 @@ int main(int argc, char** argv)
     uint64_t pedHealth = 0, maxHealth = 0, armor = 0, playerInfo = 0, frag = 0;
     ResolveStruct(localPed, pedHealth, maxHealth, armor, playerInfo, frag);
 
+    // ---- phase 5: output
     const std::vector<std::pair<const char*, uint64_t>> kv = {
+        { "BuildHash",       HashBuild() },
         { "World",           worldG ? worldG - g_base : 0 },
         { "ReplayInterface", replayG - g_base },
         { "ViewPort",        vpG ? vpG - g_base : 0 },
@@ -898,12 +1365,14 @@ int main(int argc, char** argv)
         { "PedMaxOff",       pl.listOff + 8 },
     };
     WriteJson(kv, "build_offsets.json");
+    WriteHeader(kv, "offsets.hpp", pl.arr, pl.cnt, (uint32_t)playerInfo);
 
     Log("\n--- summary ---");
     for (const auto& p : kv)
         if (p.second) Log("%-18s +0x%X", p.first, (unsigned)p.second);
 
     Log("\nnow run:  offset_dumper.exe verify build_offsets.json");
+    Log("header:   offsets.hpp");
     if (g_log) fclose(g_log);
     system("pause");
     return 0;
